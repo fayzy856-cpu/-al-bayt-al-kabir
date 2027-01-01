@@ -2116,26 +2116,54 @@ async function startScan(target){ // target: "invite" | "answer"
   if("BarcodeDetector" in window){
     try{ detector=new BarcodeDetector({formats:["qr_code"]}); }catch(e){ detector=null; }
   }
+  // تركيز مستمر لو الكاميرا بتدعمو — الرمز كثيف وبيحتاج حدة
+  try{ const tr=scanStream.getVideoTracks()[0];
+    if(tr&&tr.applyConstraints) tr.applyConstraints({advanced:[{focusMode:"continuous"}]}).catch(()=>{}); }catch(e){}
   const cv=document.createElement("canvas"), ctx=cv.getContext("2d",{willReadFrequently:true});
-  let busy=false;
+  let busy=false, frame=0, lastDetect=0, detectPending=false, finished=false;
+  const startedAt=Date.now(); let hinted=false;
+  const finish=text=>{ if(finished||!scanStream) return; finished=true;
+    try{ navigator.vibrate&&navigator.vibrate(80); }catch(e){}
+    done(String(text).trim()); };
+  const tryJsQR=(sx,sy,sw,sh,outW,invert,contrast)=>{
+    const w=Math.min(sw,outW), h=Math.max(1,Math.round(sh*w/sw));
+    cv.width=w; cv.height=h; ctx.drawImage(v,sx,sy,sw,sh,0,0,w,h);
+    const img=ctx.getImageData(0,0,w,h);
+    if(contrast){ // شد تباين للإطارات الضبابية من شاشة لشاشة
+      const d=img.data;
+      for(let i=0;i<d.length;i+=4){ const g=(d[i]+d[i+1]+d[i+2])/3;
+        const t=g<128?Math.max(0,g*1.6-40):Math.min(255,255-(255-g)*1.6+40);
+        d[i]=d[i+1]=d[i+2]=t; }
+    }
+    const res=jsQR(img.data,w,h,{inversionAttempts:invert?"attemptBoth":"dontInvert"});
+    return res&&res.data?res.data:null;
+  };
   const tick=async()=>{
-    if(!scanStream) return;
+    if(!scanStream||finished) return;
     if(v.readyState>=2&&v.videoWidth&&!busy){
-      busy=true;
+      busy=true; frame++;
       try{
-        let found=null;
-        if(detector){ try{ const codes=await detector.detect(v); if(codes&&codes.length) found=codes[0].rawValue; }catch(e){} }
-        if(found){ busy=false; return done(found.trim()); }
+        // jsQR أولاً في كل إطار — قارئ المتصفح مرات بيعلّق وما بيرجع، فما بنخليهو يعطّل المسح
         if(window.jsQR||await loadJsQR()){
-          const w=Math.min(v.videoWidth,1280), h=Math.round(v.videoHeight*w/v.videoWidth);
-          cv.width=w; cv.height=h; ctx.drawImage(v,0,0,w,h);
-          const img=ctx.getImageData(0,0,w,h);
-          const res=jsQR(img.data,w,h,{inversionAttempts:"dontInvert"});
-          if(res&&res.data){ busy=false; return done(res.data.trim()); }
-        }else{
+          const vw=v.videoWidth, vh=v.videoHeight, side=Math.min(vw,vh);
+          // قص مركزي مربع زي إطار المعاينة: الرمز بيكبر في الصورة وبيتفك أسهل
+          let found=tryJsQR((vw-side)/2,(vh-side)/2,side,side,900,frame%4===0,frame%3===0);
+          if(!found&&frame%2===0) found=tryJsQR(0,0,vw,vh,1280,false,false);
+          if(found){ busy=false; return finish(found); }
+        }else if(!detector){
           st.textContent="المتصفح ده ما فيهو قارئ QR. استخدم «أو الصق الكود».";
           stopScan(); return;
         }
+        // قارئ المتصفح بالتوازي، بمهلة، وبدون ما يوقف الحلقة
+        if(detector&&!detectPending&&Date.now()-lastDetect>300){
+          lastDetect=Date.now(); detectPending=true;
+          Promise.race([detector.detect(v),new Promise(r=>setTimeout(()=>r(null),600))])
+            .then(codes=>{ detectPending=false;
+              if(codes&&codes.length&&codes[0].rawValue) finish(codes[0].rawValue); })
+            .catch(()=>{ detectPending=false; });
+        }
+        if(!hinted&&Date.now()-startedAt>7000){ hinted=true;
+          st.textContent="لسه بنمسح… قرّب الرمز لحدي ما يملأ الإطار، وخليهو ثابت والإضاءة كويسة."; }
       }catch(e){/* إطار فاشل، نكمل */}
       busy=false;
     }
