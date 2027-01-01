@@ -2011,7 +2011,7 @@ function wireDC(dc,remote){
       bio:profNewer?(remote.bio||""):(oldF?.bio||""),username:profNewer?(remote.username||""):(oldF?.username||""),
       profileUpdatedAt:Math.max(remote.profileUpdatedAt||0,oldF?.profileUpdatedAt||0),
       unread:oldF?.unread||0,lastTs:oldF?.lastTs||0,lastPreview:oldF?.lastPreview||""});
-    dc.send(JSON.stringify({t:"hello",id:me.id,name:me.name,pub:me.pub,profile:myProfile()}));
+    startSignaling(); dc.send(JSON.stringify({t:"hello",id:me.id,name:me.name,pub:me.pub,profile:myProfile()}));
     syncGroupsWith(remote.id);
     setStatus("تم الاتصال بـ "+remote.name+"! افتح المحادثة من القائمة.","ok");
     toast(senderHidden()?"متصل":"متصل بـ "+remote.name);
@@ -2276,6 +2276,114 @@ async function acceptAnswer(){
   await pc.setRemoteDescription(expandSDP(payload.sdp,"answer"));
   setStatus("بنتصل بـ "+payload.from.name+"…","warn");
   setTimeout(()=>{ if(!conns.has(payload.from.id)) setStatus("لسه ما تم الاتصال. اتأكدوا إنكم الاتنين فاتحين التطبيق، ولو الشبكة صارمة جرّبوا نفس الواي فاي أو شبكة تانية.","warn"); },12000);
+}
+
+
+/* ============ خادم التوصيل: اتصال تلقائي بعد أول تعارف ============
+   الخادم بيعرّف التلفونين ببعض بس (حضور + عرض/رد الاتصال لحظياً).
+   الرسائل والملفات والحالات ما بتعدي عليهو ولا بتتحفظ فيهو. */
+const SIGNAL_URL="wss://al-bayt-al-kabir-signal.fayzy856.workers.dev/ws";
+let signalWS=null, signalRetry=0, signalTimer=null;
+const autoPCs=new Map(); // fid -> pc (محاولة اتصال تلقائي جارية)
+async function idHash(id){
+  const h=await crypto.subtle.digest("SHA-256",te.encode("bayt-id:"+id));
+  return [...new Uint8Array(h)].map(x=>x.toString(16).padStart(2,"0")).join("");
+}
+async function signText(text){
+  const key=await crypto.subtle.importKey("jwk",JSON.parse(me.priv),{name:"ECDSA",namedCurve:"P-256"},false,["sign"]);
+  const sig=await crypto.subtle.sign({name:"ECDSA",hash:"SHA-256"},key,te.encode(text));
+  return b64url(sig);
+}
+async function verifyText(pub,sig,text){
+  try{
+    const key=await crypto.subtle.importKey("jwk",JSON.parse(pub),{name:"ECDSA",namedCurve:"P-256"},false,["verify"]);
+    return await crypto.subtle.verify({name:"ECDSA",hash:"SHA-256"},key,unb64url(sig),te.encode(text));
+  }catch(e){ return false; }
+}
+function signalSend(obj){ if(signalWS&&signalWS.readyState===1) signalWS.send(JSON.stringify(obj)); }
+async function startSignaling(){
+  if(strictMode||!me||!me.priv||!friends.size) return;
+  if(signalWS&&signalWS.readyState===0) return;
+  if(signalWS&&signalWS.readyState===1){ signalWS.onopen&&signalWS.onopen(); return; } // تحديث قائمة الأصحاب
+  let ws; try{ ws=new WebSocket(SIGNAL_URL); }catch(e){ return; }
+  signalWS=ws;
+  ws.onopen=async()=>{
+    signalRetry=0;
+    const myHash=await idHash(me.id);
+    const friendHashes=[];
+    for(const f of friends.values()) if(!f.blocked) friendHashes.push(await idHash(f.id));
+    const ts=Date.now();
+    signalSend({t:"hello",hash:myHash,pub:me.pub,ts,friends:friendHashes,
+      sig:await signText("bayt-signal-v1:"+myHash+":"+ts)});
+  };
+  ws.onmessage=async ev=>{
+    let m; try{m=JSON.parse(ev.data);}catch(e){return;}
+    if(m.t==="welcome"){
+      for(const h of m.online||[]){
+        for(const f of friends.values()) if(await idHash(f.id)===h) maybeAutoConnect(f);
+      }
+    }
+    else if(m.t==="presence"&&m.online){
+      for(const f of friends.values()) if(await idHash(f.id)===m.hash) maybeAutoConnect(f);
+    }
+    else if(m.t==="offer") await onAutoOffer(m);
+    else if(m.t==="answer") await onAutoAnswer(m);
+  };
+  ws.onclose=()=>{
+    if(signalWS===ws) signalWS=null;
+    if(!me||strictMode) return;
+    signalRetry=Math.min(signalRetry+1,6);
+    clearTimeout(signalTimer);
+    signalTimer=setTimeout(startSignaling,Math.min(60000,2000*Math.pow(2,signalRetry)));
+  };
+  ws.onerror=()=>{ try{ws.close();}catch(e){} };
+}
+function stopSignaling(){ clearTimeout(signalTimer); if(signalWS){ const ws=signalWS; signalWS=null; try{ws.close();}catch(e){} } }
+async function maybeAutoConnect(f){
+  if(strictMode||!f||f.blocked||isOnline(f.id)||autoPCs.has(f.id)) return;
+  if(me.id>f.id) return; // واحد بس بيبدأ عشان ما يتصادموا: الأصغر معرفاً
+  const pc=newPC(); autoPCs.set(f.id,pc);
+  const dc=pc.createDataChannel("chat",{ordered:true}); dc._pc=pc; pc._dc=dc;
+  wireDC(dc,{id:f.id,name:f.name,pub:f.pub,bio:f.bio,username:f.username,profileUpdatedAt:f.profileUpdatedAt});
+  setConnState(f.id,"reconnecting");
+  try{
+    await pc.setLocalDescription(await pc.createOffer());
+    await waitICE(pc);
+    const sdp=shrinkSDP(pc.localDescription.sdp), ts=Date.now();
+    signalSend({t:"offer",to:await idHash(f.id),sdp,profile:publicMe(),ts,
+      sig:await signText("bayt-offer-v1:"+JSON.stringify(sdp)+":"+ts)});
+    setTimeout(()=>{ if(autoPCs.get(f.id)===pc&&!isOnline(f.id)){ autoPCs.delete(f.id); try{pc.close();}catch(e){} setConnState(f.id,"needs-code"); } },45000);
+  }catch(e){ autoPCs.delete(f.id); setConnState(f.id,"needs-code"); }
+}
+async function onAutoOffer(m){
+  let f=null;
+  for(const x of friends.values()) if(await idHash(x.id)===m.from) f=x;
+  if(!f||f.blocked||isOnline(f.id)||autoPCs.has(f.id)) return; // بس أصحاب معروفين
+  if(!m.profile||m.profile.id!==f.id||m.profile.pub!==f.pub) return;
+  if(Math.abs(Date.now()-(m.ts||0))>5*60000) return;
+  if(!await verifyText(f.pub,m.sig,"bayt-offer-v1:"+JSON.stringify(m.sdp)+":"+m.ts)) return;
+  const pc=newPC(); autoPCs.set(f.id,pc);
+  pc.ondatachannel=ev=>{ ev.channel._pc=pc; wireDC(ev.channel,m.profile); };
+  setConnState(f.id,"reconnecting");
+  try{
+    await pc.setRemoteDescription(expandSDP(m.sdp,"offer"));
+    await pc.setLocalDescription(await pc.createAnswer());
+    await waitICE(pc);
+    const sdp=shrinkSDP(pc.localDescription.sdp), ts=Date.now();
+    signalSend({t:"answer",to:m.from,sdp,profile:publicMe(),ts,
+      sig:await signText("bayt-answer-v1:"+JSON.stringify(sdp)+":"+ts)});
+    setTimeout(()=>{ if(autoPCs.get(f.id)===pc&&!isOnline(f.id)){ autoPCs.delete(f.id); try{pc.close();}catch(e){} setConnState(f.id,"needs-code"); } },45000);
+  }catch(e){ autoPCs.delete(f.id); setConnState(f.id,"needs-code"); }
+}
+async function onAutoAnswer(m){
+  let f=null;
+  for(const x of friends.values()) if(await idHash(x.id)===m.from) f=x;
+  const pc=f&&autoPCs.get(f.id);
+  if(!f||!pc||isOnline(f.id)) return;
+  if(!m.profile||m.profile.id!==f.id||m.profile.pub!==f.pub) return;
+  if(Math.abs(Date.now()-(m.ts||0))>5*60000) return;
+  if(!await verifyText(f.pub,m.sig,"bayt-answer-v1:"+JSON.stringify(m.sdp)+":"+m.ts)) return;
+  try{ await pc.setRemoteDescription(expandSDP(m.sdp,"answer")); }catch(e){}
 }
 
 /* ============ إرسال واستقبال ============ */
@@ -3595,7 +3703,7 @@ function refreshConnUI(){
   $("#chatState").textContent=(f&&f.blocked)?"محظور عندك"
     :cst==="reconnecting"?"انقطع — جارٍ إعادة الاتصال… 🟡"
     :on?((f&&f.showPresence===false?"آخر ظهور: مخفي":"متصل هسي 🟢")+quality)
-    :"يحتاج كود جديد — المحادثة محفوظة والرسائل بتترسل لما تتصلوا";
+    :"ما متصل هسي — حيتصل براهو أول ما يفتح التطبيق";
   $("#chatConnectBtn").style.display=on?"none":"block";
   $("#chatConnectBtn").textContent="اتصال";
   $("#voiceCallBtn").style.display="block"; $("#videoCallBtn").style.display="block";
@@ -5211,7 +5319,7 @@ async function biometricUnlock(){
     if(v.check!=="localchat-ok") throw new Error("verifier mismatch");
     cryptoKey=key; bioUnlockedSession=true;
     await loadAll(); await ensureIdentityKey();
-    show("viewHome"); renderFriends(); resetLockTimer();
+    show("viewHome"); renderFriends(); resetLockTimer(); startSignaling();
     toast("اتفتح بالبصمة 👆 غيّر رقمك السري هسي من الإعدادات ← الأمان، بدون ما تحتاج الرقم القديم.");
   }catch(e){
     $("#lockError").textContent="فتح البصمة ما تم — جرّب تاني أو اكتب رقمك السري.";
@@ -5247,7 +5355,7 @@ async function resetLockTimer(){
 function lockApp(){
   if(!cryptoKey) return;
   bioUnlockedSession=false;
-  cryptoKey=null; me=null; friends.clear(); groups.clear(); statuses.clear(); closeFriends.clear(); currentFriend=null;
+  stopSignaling(); cryptoKey=null; me=null; friends.clear(); groups.clear(); statuses.clear(); closeFriends.clear(); currentFriend=null;
   closeStatusViewer();
   $("#lockPin").value=""; $("#lockError").textContent="";
   show("viewLock");
@@ -5260,8 +5368,7 @@ async function unlockApp(){
   if(!key){ $("#lockError").textContent="الرقم غلط — حاول تاني."; navigator.vibrate&&navigator.vibrate(200); return; }
   cryptoKey=key;
   await loadAll(); await ensureIdentityKey();
-  show("viewHome"); renderFriends(); resetLockTimer();
-  
+  show("viewHome"); renderFriends(); resetLockTimer(); startSignaling();
   if(pendingLinkCode){ const l=pendingLinkCode; pendingLinkCode=null; location.hash=l.kind+"="+l.code; }
 }
 
@@ -5276,7 +5383,7 @@ async function unlockApp(){
     renderBioState();
   } else {
     await loadAll(); await ensureIdentityKey();
-    if(me){ show("viewHome"); renderFriends(); } else show("viewWelcome");
+    if(me){ show("viewHome"); renderFriends(); startSignaling(); } else show("viewWelcome");
   }
   handleLinkFragment().catch(()=>{});
   // رسومات الإيموجي بتتحمّل بس لما لوحة الإيموجي تتفتح أول مرة (أخف على الذاكرة)
